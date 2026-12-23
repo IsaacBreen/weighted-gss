@@ -154,7 +154,7 @@ fuzz_target!(|data: &[u8]| {
     for step in 0..data.len().min(512) {
         let old_gss = gss.clone();
         let old_model = model.clone();
-        match input.next() % 10 {
+        match input.next() % 11 {
             0 if model.len() < 256 => {
                 let stack = input.stack();
                 let weight = input.weight();
@@ -213,6 +213,16 @@ fuzz_target!(|data: &[u8]| {
                     let masked = weight.0 & mask;
                     (masked != 0).then(|| (stack.clone(), Bits(masked)))
                 }));
+            }
+            9 => {
+                // Does not preserve joins, so it sees whether weights are fully joined.
+                let count = |weight: &Bits| Bits(weight.0.count_ones().into());
+                gss = gss.map_weights(count);
+                model = canonical(
+                    model
+                        .iter()
+                        .map(|(stack, weight)| (stack.clone(), count(weight))),
+                );
             }
             _ => {
                 let selected = usize::from(input.next()) % snapshots.len();

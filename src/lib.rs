@@ -9,9 +9,11 @@
 
 mod gss;
 mod linear_prefix;
-mod materialize;
-mod nodes;
+mod merge;
+mod node;
+mod position;
 mod segment;
+mod small_map;
 mod stack_visit;
 mod weight;
 mod weight_regions;

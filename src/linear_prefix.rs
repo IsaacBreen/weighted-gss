@@ -1,6 +1,6 @@
 use crate::Weight;
 use crate::gss::WeightedGss;
-use crate::nodes::{UKind, URef, WKind, u_has_empty, u_segment, w_shared};
+use crate::node::{Kind, Node, Region, StackRef};
 use crate::segment::Segment;
 use smallvec::SmallVec;
 use std::hash::Hash;
@@ -26,7 +26,7 @@ where
 #[derive(Clone)]
 pub struct LinearPrefix<S, W> {
     values: Option<Segment<S>>,
-    next: URef<S>,
+    next: StackRef<S>,
     weight: Arc<W>,
     pending: SmallVec<[S; 2]>,
 }
@@ -37,10 +37,10 @@ where
     W: Weight,
 {
     pub(crate) fn from_gss(gss: &WeightedGss<S, W>) -> Option<Self> {
-        let WKind::Shared { weight, stacks } = &gss.root.kind else {
+        let Kind::Leaf(Region { weight, stacks }) = &gss.root.kind else {
             return None;
         };
-        let UKind::Segment { values, next } = &stacks.kind else {
+        let Kind::Segment { values, next } = &stacks.kind else {
             return None;
         };
         Some(Self {
@@ -54,7 +54,10 @@ where
     /// Return the number of values in the accessible linear prefix.
     #[must_use]
     pub fn len(&self) -> usize {
-        let current = self.values.as_ref().map_or(0, Segment::len);
+        let current = self
+            .values
+            .as_ref()
+            .map_or(0, |values| values.as_slice().len());
         self.pending
             .len()
             .saturating_add(current)
@@ -76,26 +79,26 @@ where
         depth_from_top -= self.pending.len();
 
         if let Some(values) = &self.values {
-            if depth_from_top < values.len() {
-                return values.get(depth_from_top);
+            if depth_from_top < values.as_slice().len() {
+                return values.as_slice().get(depth_from_top);
             }
-            depth_from_top -= values.len();
+            depth_from_top -= values.as_slice().len();
         }
 
         let mut next = &self.next;
         loop {
             match &next.kind {
-                UKind::Segment {
+                Kind::Segment {
                     values,
                     next: following,
                 } => {
-                    if depth_from_top < values.len() {
-                        return values.get(depth_from_top);
+                    if depth_from_top < values.as_slice().len() {
+                        return values.as_slice().get(depth_from_top);
                     }
-                    depth_from_top -= values.len();
+                    depth_from_top -= values.as_slice().len();
                     next = following;
                 }
-                UKind::Branch { .. } => return None,
+                _ => return None,
             }
         }
     }
@@ -104,7 +107,7 @@ where
     #[must_use]
     pub fn floor_is_empty(&self) -> bool {
         let floor = segment_chain_floor(&self.next);
-        floor.paths == 1 && u_has_empty(floor)
+        matches!(&floor.kind, Kind::Fork { empty: Some(()), children } if children.len() == 0)
     }
 
     /// Push one value onto the prefix.
@@ -123,17 +126,17 @@ where
             let Some(values) = self.values.take() else {
                 break;
             };
-            if count < values.len() {
+            if count < values.as_slice().len() {
                 self.values = values.drop_front(count);
                 return 0;
             }
-            count -= values.len();
+            count -= values.as_slice().len();
             match &self.next.kind {
-                UKind::Segment { values, next } => {
+                Kind::Segment { values, next } => {
                     self.values = Some(values.clone());
                     self.next = next.clone();
                 }
-                UKind::Branch { .. } => {
+                _ => {
                     self.values = None;
                     break;
                 }
@@ -145,33 +148,35 @@ where
     /// Convert the view back into a weighted GSS.
     #[must_use]
     pub fn into_gss(self) -> WeightedGss<S, W> {
-        let mut stacks = match self.values {
-            Some(values) => u_segment(values, self.next),
-            None => self.next,
-        };
-        if !self.pending.is_empty() {
-            stacks = u_segment(
-                Segment::from_top_first(self.pending.into_iter().rev().collect()),
-                stacks,
-            );
+        let mut pending = self.pending.into_vec();
+        pending.reverse();
+        let mut stacks = self.next;
+        for values in [self.values, Segment::from_top_first(pending)]
+            .into_iter()
+            .flatten()
+        {
+            stacks = Node::segment(values, stacks);
         }
         WeightedGss {
-            root: w_shared(self.weight, stacks),
+            root: Node::leaf(Region {
+                weight: self.weight,
+                stacks,
+            }),
         }
     }
 }
 
-fn segment_chain_len<S>(mut node: &URef<S>) -> usize {
+fn segment_chain_len<S>(mut node: &StackRef<S>) -> usize {
     let mut len = 0usize;
-    while let UKind::Segment { values, next } = &node.kind {
-        len = len.saturating_add(values.len());
+    while let Kind::Segment { values, next } = &node.kind {
+        len = len.saturating_add(values.as_slice().len());
         node = next;
     }
     len
 }
 
-fn segment_chain_floor<S>(mut node: &URef<S>) -> &URef<S> {
-    while let UKind::Segment { next, .. } = &node.kind {
+fn segment_chain_floor<S>(mut node: &StackRef<S>) -> &StackRef<S> {
+    while let Kind::Segment { next, .. } = &node.kind {
         node = next;
     }
     node

@@ -1,4 +1,4 @@
-use crate::nodes::{UKind, URef, WKind, WRef, u_id, w_id};
+use crate::node::{Kind, Node};
 use crate::{Weight, WeightedGss as CoreWeightedGss};
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
@@ -137,53 +137,116 @@ impl Weight for PyWeight {
     }
 }
 
-fn enqueue_weighted_node(
-    node: &WRef<PyKey, PyWeight>,
-    ids: &mut FxHashMap<usize, usize>,
-    queue: &mut VecDeque<WRef<PyKey, PyWeight>>,
-) -> usize {
-    let pointer = w_id(node);
-    if let Some(id) = ids.get(&pointer) {
-        return *id;
-    }
-    let id = ids.len();
-    ids.insert(pointer, id);
-    queue.push_back(node.clone());
-    id
+/// Collects the graph as plain Python data, for inspection only.
+struct StructureDump<'py> {
+    py: Python<'py>,
+    nodes: Bound<'py, PyList>,
+    edges: Bound<'py, PyList>,
+    weights: Bound<'py, PyList>,
+    weight_ids: FxHashMap<*const PyWeight, String>,
 }
 
-fn enqueue_unweighted_node(
-    node: &URef<PyKey>,
-    ids: &mut FxHashMap<usize, usize>,
-    queue: &mut VecDeque<URef<PyKey>>,
-) -> usize {
-    let pointer = u_id(node);
-    if let Some(id) = ids.get(&pointer) {
-        return *id;
-    }
-    let id = ids.len();
-    ids.insert(pointer, id);
-    queue.push_back(node.clone());
-    id
+/// Numbers the nodes of one layer in the order they are found.
+struct NodeQueue<N> {
+    prefix: char,
+    ids: FxHashMap<*const N, String>,
+    waiting: VecDeque<Arc<N>>,
 }
 
-fn weight_reference(
-    py: Python<'_>,
-    weight: &Arc<PyWeight>,
-    ids: &mut FxHashMap<usize, usize>,
-    output: &Bound<'_, PyList>,
-) -> PyResult<String> {
-    let pointer = Arc::as_ptr(weight) as usize;
-    if let Some(id) = ids.get(&pointer) {
-        return Ok(format!("a{id}"));
+impl<N> NodeQueue<N> {
+    fn new(prefix: char) -> Self {
+        Self {
+            prefix,
+            ids: FxHashMap::default(),
+            waiting: VecDeque::new(),
+        }
     }
-    let id = ids.len();
-    ids.insert(pointer, id);
-    let entry = PyDict::new(py);
-    entry.set_item("id", format!("a{id}"))?;
-    entry.set_item("value", weight.0.clone_ref(py))?;
-    output.append(entry)?;
-    Ok(format!("a{id}"))
+
+    fn id(&mut self, node: &Arc<N>) -> String {
+        let next = self.ids.len();
+        let id = self.ids.entry(Arc::as_ptr(node)).or_insert_with(|| {
+            self.waiting.push_back(node.clone());
+            format!("{}{next}", self.prefix)
+        });
+        id.clone()
+    }
+}
+
+impl<'py> StructureDump<'py> {
+    fn new(py: Python<'py>) -> Self {
+        Self {
+            py,
+            nodes: PyList::empty(py),
+            edges: PyList::empty(py),
+            weights: PyList::empty(py),
+            weight_ids: FxHashMap::default(),
+        }
+    }
+
+    fn weight(&mut self, weight: &Arc<PyWeight>) -> PyResult<String> {
+        if let Some(id) = self.weight_ids.get(&Arc::as_ptr(weight)) {
+            return Ok(id.clone());
+        }
+        let id = format!("a{}", self.weight_ids.len());
+        self.weight_ids.insert(Arc::as_ptr(weight), id.clone());
+        let entry = PyDict::new(self.py);
+        entry.set_item("id", &id)?;
+        entry.set_item("value", weight.0.clone_ref(self.py))?;
+        self.weights.append(entry)?;
+        Ok(id)
+    }
+
+    fn edge(&self, from: &str, to: String, kind: &str) -> PyResult<Bound<'py, PyDict>> {
+        let edge = PyDict::new(self.py);
+        edge.set_item("from", from)?;
+        edge.set_item("to", to)?;
+        edge.set_item("kind", kind)?;
+        self.edges.append(&edge)?;
+        Ok(edge)
+    }
+
+    /// Dump every waiting node of a layer, and the nodes they lead to.
+    fn layer<E, L>(
+        &mut self,
+        queue: &mut NodeQueue<Node<PyKey, E, L>>,
+        (name, kind): (&str, &str),
+        mut empty_stack: impl FnMut(&mut Self, &Bound<'py, PyDict>, Option<&E>) -> PyResult<()>,
+        mut leaf: impl FnMut(&mut Self, &Bound<'py, PyDict>, &str, &L) -> PyResult<()>,
+    ) -> PyResult<()> {
+        while let Some(node) = queue.waiting.pop_front() {
+            let id = queue.id(&node);
+            let output = PyDict::new(self.py);
+            output.set_item("id", &id)?;
+            output.set_item("enum", kind)?;
+            output.set_item("layer", name)?;
+            output.set_item("paths", node.stacks)?;
+            output.set_item("max_depth", node.max_depth)?;
+            match &node.kind {
+                Kind::Fork { empty, children } => {
+                    output.set_item("variant", "Branch")?;
+                    empty_stack(self, &output, empty.as_ref())?;
+                    for (value, child) in children.iter() {
+                        let edge = self.edge(&id, queue.id(child), "stack")?;
+                        edge.set_item("value", value.object.clone_ref(self.py))?;
+                        edge.set_item("alternative", 0)?;
+                    }
+                }
+                Kind::Segment { values, next } => {
+                    output.set_item("variant", "Segment")?;
+                    let values = values.as_slice().iter();
+                    let values = values.map(|value| value.object.clone_ref(self.py));
+                    output.set_item("values_top_first", values.collect::<Vec<_>>())?;
+                    self.edge(&id, queue.id(next), "segment_next")?;
+                }
+                Kind::Leaf(value) => {
+                    output.set_item("variant", "Shared")?;
+                    leaf(self, &output, &id, value)?;
+                }
+            }
+            self.nodes.append(output)?;
+        }
+        Ok(())
+    }
 }
 
 /// A persistent collection of weighted stack alternatives.
@@ -233,143 +296,36 @@ impl PyWeightedGss {
     }
 
     fn dump_structure(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let mut dump = StructureDump::new(py);
+        let mut weighted = NodeQueue::new('w');
+        let mut unweighted = NodeQueue::new('u');
+        let root = weighted.id(&self.inner.root);
+        dump.layer(
+            &mut weighted,
+            ("weighted", "WKind"),
+            |dump, output, weight| {
+                let weights = weight.map(|weight| dump.weight(weight)).transpose()?;
+                output.set_item("empty_weights", Vec::from_iter(weights))
+            },
+            |dump, output, id, region| {
+                output.set_item("weight", dump.weight(&region.weight)?)?;
+                dump.edge(id, unweighted.id(&region.stacks), "shared_stacks")?;
+                Ok(())
+            },
+        )?;
+        dump.layer(
+            &mut unweighted,
+            ("unweighted", "UKind"),
+            |_, output, empty| output.set_item("empty", empty.is_some()),
+            |_, _, _, leaf| match *leaf {},
+        )?;
+
         let result = PyDict::new(py);
-        let nodes = PyList::empty(py);
-        let edges = PyList::empty(py);
-        let weights = PyList::empty(py);
-
-        let mut weighted_ids = FxHashMap::default();
-        let mut unweighted_ids = FxHashMap::default();
-        let mut weight_ids = FxHashMap::default();
-        let mut weighted_queue = VecDeque::new();
-        let mut unweighted_queue = VecDeque::new();
-
-        let root_id =
-            enqueue_weighted_node(&self.inner.root, &mut weighted_ids, &mut weighted_queue);
-
-        while let Some(node) = weighted_queue.pop_front() {
-            let source_id = weighted_ids[&w_id(&node)];
-            let node_output = PyDict::new(py);
-            node_output.set_item("id", format!("w{source_id}"))?;
-            node_output.set_item("enum", "WKind")?;
-            node_output.set_item("layer", "weighted")?;
-            node_output.set_item("paths", node.paths)?;
-            node_output.set_item("max_depth", node.max_depth)?;
-
-            match &node.kind {
-                WKind::Branch { empty, children } => {
-                    node_output.set_item("variant", "Branch")?;
-                    let empty_weights = PyList::empty(py);
-                    for weight in empty {
-                        empty_weights.append(weight_reference(
-                            py,
-                            weight,
-                            &mut weight_ids,
-                            &weights,
-                        )?)?;
-                    }
-                    node_output.set_item("empty_weights", empty_weights)?;
-
-                    for (value, alternatives) in children {
-                        for (alternative, child) in alternatives.iter().enumerate() {
-                            let target_id = enqueue_weighted_node(
-                                child,
-                                &mut weighted_ids,
-                                &mut weighted_queue,
-                            );
-                            let edge = PyDict::new(py);
-                            edge.set_item("from", format!("w{source_id}"))?;
-                            edge.set_item("to", format!("w{target_id}"))?;
-                            edge.set_item("kind", "stack")?;
-                            edge.set_item("value", value.object.clone_ref(py))?;
-                            edge.set_item("alternative", alternative)?;
-                            edges.append(edge)?;
-                        }
-                    }
-                }
-                WKind::Segment { values, next } => {
-                    node_output.set_item("variant", "Segment")?;
-                    let segment_values =
-                        PyList::new(py, values.iter().map(|value| value.object.clone_ref(py)))?;
-                    node_output.set_item("values_top_first", segment_values)?;
-                    let target_id =
-                        enqueue_weighted_node(next, &mut weighted_ids, &mut weighted_queue);
-                    let edge = PyDict::new(py);
-                    edge.set_item("from", format!("w{source_id}"))?;
-                    edge.set_item("to", format!("w{target_id}"))?;
-                    edge.set_item("kind", "segment_next")?;
-                    edges.append(edge)?;
-                }
-                WKind::Shared { weight, stacks } => {
-                    node_output.set_item("variant", "Shared")?;
-                    node_output.set_item(
-                        "weight",
-                        weight_reference(py, weight, &mut weight_ids, &weights)?,
-                    )?;
-                    let target_id =
-                        enqueue_unweighted_node(stacks, &mut unweighted_ids, &mut unweighted_queue);
-                    let edge = PyDict::new(py);
-                    edge.set_item("from", format!("w{source_id}"))?;
-                    edge.set_item("to", format!("u{target_id}"))?;
-                    edge.set_item("kind", "shared_stacks")?;
-                    edges.append(edge)?;
-                }
-            }
-            nodes.append(node_output)?;
-        }
-
-        while let Some(node) = unweighted_queue.pop_front() {
-            let source_id = unweighted_ids[&u_id(&node)];
-            let node_output = PyDict::new(py);
-            node_output.set_item("id", format!("u{source_id}"))?;
-            node_output.set_item("enum", "UKind")?;
-            node_output.set_item("layer", "unweighted")?;
-            node_output.set_item("paths", node.paths)?;
-            node_output.set_item("max_depth", node.max_depth)?;
-
-            match &node.kind {
-                UKind::Branch { empty, children } => {
-                    node_output.set_item("variant", "Branch")?;
-                    node_output.set_item("empty", *empty)?;
-                    for (value, alternatives) in children {
-                        for (alternative, child) in alternatives.iter().enumerate() {
-                            let target_id = enqueue_unweighted_node(
-                                child,
-                                &mut unweighted_ids,
-                                &mut unweighted_queue,
-                            );
-                            let edge = PyDict::new(py);
-                            edge.set_item("from", format!("u{source_id}"))?;
-                            edge.set_item("to", format!("u{target_id}"))?;
-                            edge.set_item("kind", "stack")?;
-                            edge.set_item("value", value.object.clone_ref(py))?;
-                            edge.set_item("alternative", alternative)?;
-                            edges.append(edge)?;
-                        }
-                    }
-                }
-                UKind::Segment { values, next } => {
-                    node_output.set_item("variant", "Segment")?;
-                    let segment_values =
-                        PyList::new(py, values.iter().map(|value| value.object.clone_ref(py)))?;
-                    node_output.set_item("values_top_first", segment_values)?;
-                    let target_id =
-                        enqueue_unweighted_node(next, &mut unweighted_ids, &mut unweighted_queue);
-                    let edge = PyDict::new(py);
-                    edge.set_item("from", format!("u{source_id}"))?;
-                    edge.set_item("to", format!("u{target_id}"))?;
-                    edge.set_item("kind", "segment_next")?;
-                    edges.append(edge)?;
-                }
-            }
-            nodes.append(node_output)?;
-        }
-
         result.set_item("schema", "weighted-gss/internal-structure/v1")?;
-        result.set_item("root", format!("w{root_id}"))?;
-        result.set_item("nodes", nodes)?;
-        result.set_item("edges", edges)?;
-        result.set_item("weights", weights)?;
+        result.set_item("root", root)?;
+        result.set_item("nodes", dump.nodes)?;
+        result.set_item("edges", dump.edges)?;
+        result.set_item("weights", dump.weights)?;
         Ok(result.into_any().unbind())
     }
 }

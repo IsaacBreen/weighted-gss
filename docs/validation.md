@@ -8,11 +8,12 @@ The ordinary integration tests cover:
 
 - construction, merge, push, pop, `popn`, and top selection;
 - weight joining when different paths collapse to the same concrete stack;
-- factored weight mapping and filtering;
+- weight mapping and filtering;
 - bounded visitors and materialisation;
 - deep deterministic stacks;
 - large shared stack languages;
-- persistence and allocator-reuse regressions;
+- persistence;
+- graphs too deep for recursion or with too many stacks to visit one by one (`tests/shared_graphs.rs`);
 - the Rust and Python public APIs.
 
 Run them with:
@@ -33,7 +34,7 @@ The generated operations include:
 
 - adding and merging alternatives;
 - push, pop, `popn`, `retain_top`, `retain_empty`, and `pop_top`;
-- join-preserving `map_weights` and `filter_map_weights` transformations;
+- `map_weights` and `filter_map_weights`, including a transform that does not preserve joins;
 - restoring earlier persistent snapshots.
 
 After every operation it checks:

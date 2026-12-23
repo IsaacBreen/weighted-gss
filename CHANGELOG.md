@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented here. The project follows semantic versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- Dropping or visiting a very deep value no longer overflows the stack.
+- `popn` no longer takes exponential time on graphs with shared levels.
+- Merging graphs that share structure under different weights no longer takes exponential time on common shapes.
+- Merging the same alternatives again no longer grows the graph.
+
+### Changed
+
+- Rewrite the private graph so that each fork has one child per top value. The public Rust and Python APIs are unchanged.
+- `map_weights` and `filter_map_weights` are now guaranteed to see each stack's joined weight. The documentation used to allow results that depended on the internal graph.
+- `to_stacks` and `for_each_stack_top_first` check their limit in constant time.
+- `merge` now always combines children with the same top value. Before, it left them separate when weights were equal. Some languages have no small graph of this form, and building those by merging is exponentially slower than before. See "Cost of merging" in `docs/semantics.md`.
+- The debugging dump in the Python bindings keeps its format and reports `alternative` as 0 everywhere.
+
 ## [0.2.2] - 2026-07-28
 
 - Redesign the benchmark suite around like-for-like public operation traces, separating structural growth from conversion of already materialised stacks.

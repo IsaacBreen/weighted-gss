@@ -1,7 +1,7 @@
 use crate::Weight;
 use crate::gss::WeightedGss;
-use crate::nodes::*;
-use smallvec::SmallVec;
+use crate::position::{Fork, Position, WeightedPosition};
+use smallvec::{SmallVec, smallvec};
 use std::fmt;
 use std::hash::Hash;
 
@@ -11,12 +11,6 @@ use std::hash::Hash;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StackLimitExceeded(());
 
-impl StackLimitExceeded {
-    pub(crate) const fn new() -> Self {
-        Self(())
-    }
-}
-
 impl fmt::Display for StackLimitExceeded {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("the weighted GSS exceeds the configured distinct-stack limit")
@@ -25,124 +19,53 @@ impl fmt::Display for StackLimitExceeded {
 
 impl std::error::Error for StackLimitExceeded {}
 
-/// Visit distinct concrete stacks in top-first order without unbounded expansion.
+/// Visit each distinct stack once, top first, with its joined weight.
 ///
-/// At most `max_stacks` callbacks are made. Equal concrete stacks are coalesced
-/// and their weights joined before the callback. Returns [`StackLimitExceeded`]
-/// without invoking the callback when the complete result would exceed the
-/// supplied limit.
+/// Returns [`StackLimitExceeded`] without calling `visit` when there are more
+/// than `max_stacks` stacks. That check takes constant time.
 pub fn for_each_stack_top_first<S, W>(
     gss: &WeightedGss<S, W>,
     max_stacks: usize,
-    mut visit: impl FnMut(&[S], &W),
+    visit: impl FnMut(&[S], &W),
 ) -> Result<(), StackLimitExceeded>
 where
     S: Clone + Eq + Hash,
     W: Weight,
 {
-    if gss.root.paths == 1 {
-        let mut stack = SmallVec::<[S; 16]>::new();
-        if let Some(weight) = single_weighted_path(&gss.root, &mut stack) {
-            if max_stacks == 0 {
-                return Err(StackLimitExceeded::new());
-            }
-            visit(&stack, weight);
-            return Ok(());
-        }
-    }
+    check_limit(gss, max_stacks)?;
+    self::visit(gss.position(), visit);
+    Ok(())
+}
 
-    let mut stacks = crate::materialize::materialize_stacks(&gss.root, max_stacks)?;
-    for (stack, weight) in &mut stacks {
-        stack.reverse();
-        visit(stack, weight);
+pub(crate) fn check_limit<S, W>(
+    gss: &WeightedGss<S, W>,
+    max_stacks: usize,
+) -> Result<(), StackLimitExceeded> {
+    if gss.root.stacks > max_stacks {
+        return Err(StackLimitExceeded(()));
     }
     Ok(())
 }
 
-pub(crate) fn collect_stacks_top_first<S, W>(
-    gss: &WeightedGss<S, W>,
-    max_stacks: usize,
-) -> Result<Vec<(Vec<S>, W)>, StackLimitExceeded>
+pub(crate) fn visit<S, W>(start: WeightedPosition<'_, S, W>, mut visit: impl FnMut(&[S], &W))
 where
     S: Clone + Eq + Hash,
     W: Weight,
 {
-    if gss.root.paths == 1 {
-        let mut stack = SmallVec::<[S; 16]>::new();
-        if let Some(weight) = single_weighted_path(&gss.root, &mut stack) {
-            if max_stacks == 0 {
-                return Err(StackLimitExceeded::new());
-            }
-            return Ok(vec![(stack.into_vec(), weight.clone())]);
+    let mut stack = SmallVec::<[S; 16]>::new();
+    // Where to continue: the values to keep, the next value, and what follows.
+    let mut work: SmallVec<[_; 4]> = smallvec![(0, None::<&S>, start)];
+    while let Some((kept, top, mut position)) = work.pop() {
+        stack.truncate(kept);
+        stack.extend(top.cloned());
+        while !position.values().is_empty() {
+            let run = position.values();
+            stack.extend(run.iter().cloned());
+            position = position.skip(run.len());
         }
-    }
-
-    let mut stacks = crate::materialize::materialize_stacks(&gss.root, max_stacks)?;
-    for (stack, _) in &mut stacks {
-        stack.reverse();
-    }
-    Ok(stacks)
-}
-
-fn single_weighted_path<'a, S, W>(
-    mut node: &'a WRef<S, W>,
-    output: &mut SmallVec<[S; 16]>,
-) -> Option<&'a W>
-where
-    S: Clone,
-{
-    loop {
-        match &node.kind {
-            WKind::Shared { weight, stacks } => {
-                single_unweighted_path(stacks, output)?;
-                return Some(weight.as_ref());
-            }
-            WKind::Segment { values, next } => {
-                output.extend(values.iter().cloned());
-                node = next;
-            }
-            WKind::Branch { empty, children } => {
-                if empty.len() == 1 && children.is_empty() {
-                    return Some(empty[0].as_ref());
-                }
-                let mut entries = children
-                    .iter()
-                    .flat_map(|(top, values)| values.iter().map(move |child| (top, child)));
-                let (top, child) = entries.next()?;
-                if entries.next().is_some() || !empty.is_empty() {
-                    return None;
-                }
-                output.push(top.clone());
-                node = child;
-            }
+        if let Some(weight) = position.empty_weight() {
+            visit(&stack, weight);
         }
-    }
-}
-
-fn single_unweighted_path<S>(mut node: &URef<S>, output: &mut SmallVec<[S; 16]>) -> Option<()>
-where
-    S: Clone,
-{
-    loop {
-        match &node.kind {
-            UKind::Segment { values, next } => {
-                output.extend(values.iter().cloned());
-                node = next;
-            }
-            UKind::Branch { empty, children } => {
-                if *empty && children.is_empty() {
-                    return Some(());
-                }
-                let mut entries = children
-                    .iter()
-                    .flat_map(|(top, values)| values.iter().map(move |child| (top, child)));
-                let (top, child) = entries.next()?;
-                if entries.next().is_some() || *empty {
-                    return None;
-                }
-                output.push(top.clone());
-                node = child;
-            }
-        }
+        position.each_child(|top, child| work.push((stack.len(), Some(top), child)));
     }
 }

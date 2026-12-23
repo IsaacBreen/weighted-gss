@@ -4,13 +4,13 @@
 
 A `WeightedGss<S, W>` represents a finite mapping from concrete stacks to weights. Stacks are ordered bottom-to-top.
 
-Internally, several structural paths may spell the same concrete stack. The observable weight of that stack is the join of all corresponding path weights:
+Building, merging and popping can produce the same stack more than once. Its weight is then the join of all the weights it was given:
 
 ```text
-meaning(gss, stack) = join(path weights for paths spelling stack)
+meaning(gss, stack) = join(weights given to that stack)
 ```
 
-Graph sharing, path duplication, and eager coalescing are implementation details.
+This join happens inside the operation that makes the stacks coincide, so every stack has exactly one stored weight at all times.
 
 ## Weight laws
 
@@ -24,31 +24,16 @@ Weights implement ordinary equality. Equal weights may be factored over one shar
 
 Set union, bitwise OR, minimum, and maximum are typical joins. Integer addition is generally not valid because it is not idempotent.
 
-## Factored weight regions
+## Stored weights
 
-The representation may factor one weight over a shared language containing many
-stacks. Conversely, equal weight values may occur in several distinct stored
-regions. Therefore `weights()` does not yield one item per stack: its order and
-item count are unspecified and are not semantic properties.
+One stored weight may cover many stacks that share structure. Equal weights may
+also be stored more than once. So `weights()` does not yield one item per stack,
+and its order and item count are unspecified.
 
-`map_weights(f)` and `filter_map_weights(f)` apply `f` once to each distinct
-reachable stored weight region while preserving graph sharing. They do not first
-materialise stacks or compute each stack's joined weight. `None` from
-`filter_map_weights` removes the complete stack sublanguage covered by that
-region.
-
-No additional algebraic law is required to use these operations. When the result
-must be independent of equivalent internal refactorings, however, the transform
-must preserve joins. For `map_weights`:
-
-```text
-f(a ⋁ b) = f(a) ⋁ f(b)
-```
-
-For `filter_map_weights`, treat `None` as no contribution and define the join of
-two `Some` values using `V::join`; the lifted transform must preserve joins under
-that operation. Callbacks that do not satisfy this condition intentionally observe
-the current weight factorisation.
+`map_weights(f)` gives each stack the weight `f(w)`, where `w` is its joined
+weight. `filter_map_weights(f)` does the same and removes the stacks for which `f`
+returns `None`. Both call `f` once per stored weight and keep the graph sharing.
+`f` does not need to preserve joins.
 
 There is no mutable weight iterator. A `WeightedGss` is persistent, and one stored
 weight may be shared by many stacks and graph parents.
@@ -84,7 +69,7 @@ When operations make two stacks coincide, their weights are joined.
 
 `joined_weight()` joins the weights of every represented alternative and returns `None` only for an empty GSS.
 
-`to_stacks(max_stacks)` returns canonical bottom-to-top stacks with coincident weights joined. The bound is the number of distinct concrete stacks in the result. Exceeding it returns the opaque `StackLimitExceeded`; materialisation never silently truncates and does not expose encoded-path counts.
+`to_stacks(max_stacks)` returns canonical bottom-to-top stacks with coincident weights joined. The bound is the number of distinct concrete stacks in the result. Exceeding it returns the opaque `StackLimitExceeded`; materialisation never silently truncates. The check takes constant time.
 
 `for_each_stack_top_first(gss, max_stacks, visit)` uses the same semantic bound while presenting each stack as a borrowed top-first slice.
 
@@ -92,7 +77,15 @@ When operations make two stacks coincide, their weights are joined.
 
 Operations return new values and retain immutable sharing where possible. Existing values remain usable.
 
-`WeightedGss` deliberately does not implement equality or hashing. Representation equality, raw-path equality, and equality of the extensional stack-to-weight mapping are distinct concepts.
+`WeightedGss` deliberately does not implement equality or hashing. Two values with the same stacks and weights can have different graphs.
+
+## Cost of merging
+
+Each fork in the graph has one child per top value. This is what keeps weights exact, limit checks constant-time and `popn` proportional to the graph.
+
+`merge` keeps it true by combining children with the same top value, down to the point where the two graphs stop overlapping. The cost follows the overlapping part of the graphs, and does not depend on the number of stacks.
+
+Some languages have no small graph of this form. An example is every stack of up to `2k` values whose `k`-th value from the bottom is fixed. Building that one by repeated merging takes time and memory exponential in `k`.
 
 ## Linear-prefix fast path
 

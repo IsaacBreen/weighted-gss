@@ -1,56 +1,46 @@
 use std::sync::Arc;
 
+/// A non-empty run of stack values, stored top first.
 #[derive(Clone)]
-pub(crate) struct Segment<S> {
-    data: Arc<Vec<S>>,
-    start: usize,
-    end: usize,
+pub(crate) enum Segment<S> {
+    One(S),
+    Many { values: Arc<[S]>, start: usize },
 }
 
 impl<S> Segment<S> {
-    pub(crate) fn from_top_first(values: Vec<S>) -> Self {
-        let end = values.len();
-        Self {
-            data: Arc::new(values),
-            start: 0,
-            end,
+    /// Returns `None` when there are no values.
+    pub(crate) fn from_top_first(mut values: Vec<S>) -> Option<Self> {
+        match values.len() {
+            0 => None,
+            1 => values.pop().map(Self::One),
+            _ => Some(Self::Many {
+                values: values.into(),
+                start: 0,
+            }),
         }
     }
 
-    pub(crate) fn one(value: S) -> Self {
-        Self::from_top_first(vec![value])
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.end - self.start
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.start == self.end
-    }
-
-    pub(crate) fn get(&self, depth: usize) -> Option<&S> {
-        self.data
-            .get(self.start + depth)
-            .filter(|_| depth < self.len())
-    }
-
-    pub(crate) fn first(&self) -> Option<&S> {
-        self.get(0)
-    }
-
-    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &S> + ExactSizeIterator {
-        self.data[self.start..self.end].iter()
-    }
-
-    pub(crate) fn drop_front(&self, count: usize) -> Option<Self> {
-        if count >= self.len() {
-            return None;
+    pub(crate) fn as_slice(&self) -> &[S] {
+        match self {
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many { values, start } => &values[*start..],
         }
-        Some(Self {
-            data: self.data.clone(),
-            start: self.start + count,
-            end: self.end,
-        })
+    }
+
+    /// Drop the first `count` values, sharing the rest. `None` when none remain.
+    pub(crate) fn drop_front(&self, count: usize) -> Option<Self>
+    where
+        S: Clone,
+    {
+        if count == 0 {
+            return Some(self.clone());
+        }
+        match self {
+            Self::Many { values, start } if start + count < values.len() => Some(Self::Many {
+                values: values.clone(),
+                start: start + count,
+            }),
+            _ => None,
+        }
     }
 }
