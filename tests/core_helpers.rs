@@ -85,7 +85,4 @@ fn bounded_visit_handles_a_deep_single_stack_iteratively() {
     assert_eq!(stack.first(), Some(&0));
     assert_eq!(stack.last(), Some(&19_999));
     assert_eq!(weight, Bits(1));
-
-    // Dropping an artificially deep Arc chain is independently recursive.
-    std::mem::forget(gss);
 }

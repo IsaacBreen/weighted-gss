@@ -82,7 +82,7 @@ The core methods are:
 
 `to_stacks(max_stacks)` returns canonical `(stack, weight)` pairs and fails with the opaque `StackLimitExceeded` error rather than returning more than the requested number of distinct stacks.
 
-`weights()` iterates stored factored weight regions, not concrete stacks. One weight may cover many stacks, equal weights may appear more than once, and count/order are unspecified. `map_weights` and `filter_map_weights` transform those regions without materialising stacks; see [Semantics and invariants](docs/semantics.md) for the representation-independence condition.
+`weights()` iterates over stored weights. One stored weight may cover many stacks, equal weights may appear more than once, and the order and count are unspecified. `map_weights` and `filter_map_weights` replace the joined weight of every stack without materialising stacks. See [Semantics and invariants](docs/semantics.md).
 
 ## Bounded inspection and linear prefixes
 
@@ -96,15 +96,15 @@ Neither operation exposes graph nodes, structural paths, or canonical stack-lang
 
 Correctness is checked against an explicit stack-to-weight map through deterministic tests, shrinkable property-based operation sequences, and an oracle-backed `cargo-fuzz` target. Benchmark baselines implement the same extensional semantics with explicit maps or sets, and the structural benchmark builders are themselves checked for identical outputs.
 
-Representative Criterion point estimates from one clean Apple M1 Pro run are shown below. Input preparation and output destruction are excluded from construction timings. These are measurements of particular public operation traces, not machine-independent guarantees.
+Criterion point estimates from one Apple M1 Pro are shown below, from short runs on 2026-12-23 with other work on the machine. Input preparation and output destruction are excluded from construction timings. These are measurements of particular public operation traces, not machine-independent guarantees.
 
 | Workload | `WeightedGss` | Explicit map | What it shows |
 |---|---:|---:|---|
-| Grow a 65,536-stack binary language through 16 rounds of push and merge, preserving two weight classes | 12.5 µs | 26.6 ms | Structural evolution remains compact while the explicit population doubles each round |
-| Pop a structurally built 4,096-stack binary language | 104 ns | 235 µs | A shared graph operation need not enumerate the represented stacks |
-| Fork a persistent 512-stack value twice | 163 ns | 101 µs | Immutable structure is reused rather than copied |
-| Import an already enumerated list of 1,024 weighted stacks | 3.57 ms | 15.1 µs | Conversion from the explicit representation naturally favours the explicit map |
-| Materialise 1,024 concrete stacks as owned output | 86.9 µs | 36.5 µs | Complete output remains proportional to the concrete language |
+| Grow a 65,536-stack binary language through 16 rounds of push and merge, preserving two weight classes | 3.70 µs | 14.8 ms | Structural evolution remains compact while the explicit population doubles each round |
+| Pop a structurally built 4,096-stack binary language | 58.4 ns | 180 µs | A shared graph operation need not enumerate the represented stacks |
+| Fork a persistent 512-stack value twice | 40.5 ns | 75.0 µs | Immutable structure is reused rather than copied |
+| Import an already enumerated list of 1,024 weighted stacks | 810 µs | 16.6 µs | Conversion from the explicit representation naturally favours the explicit map |
+| Materialise 1,024 concrete stacks as owned output | 33.8 µs | 22.5 µs | Complete output remains proportional to the concrete language |
 
 The distinction between **structural evolution** and **flat import or enumeration** is fundamental. `WeightedGss` is intended to preserve and update shared stack structure; it is not a faster hash map for inputs that have already been fully expanded.
 

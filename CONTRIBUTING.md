@@ -36,12 +36,13 @@ Run wheel and sdist installs in clean virtual environments before release.
 - Preserve stack-to-weight correlation.
 - Treat `Weight::join` as associative, commutative, and idempotent.
 - Keep representation details private.
-- Document that `weights`, `map_weights`, and `filter_map_weights` operate on factored weight regions.
+- Keep one child per top value in every fork, so every stack has exactly one stored weight.
 - Keep materialisation bounded; do not introduce it into hot stack operations.
 - Keep representation-sensitive implementation details private.
 - Preserve `LinearPrefix` behaviour over both complete and branched hidden floors.
 - Test semantic operations against an explicit stack-to-weight model.
-- Test any pointer-based memoisation against allocator address reuse.
+- Key memo tables only by addresses inside the inputs of an operation, which stay alive until it ends.
+- Never recurse over the graph: it can be as deep as the input, including when it is dropped.
 - Validate substantial API changes through the GLRMask public-API adapter.
 
 ## Correctness and performance changes

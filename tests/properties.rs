@@ -20,6 +20,7 @@ enum Op {
     PopTop(u8),
     MapMask(u64),
     FilterMask(u64),
+    CountBits,
     Restore(usize),
 }
 
@@ -42,6 +43,7 @@ fn operation_strategy() -> impl Strategy<Value = Op> {
         3 => (0_u8..=7).prop_map(Op::PopTop),
         2 => any::<u16>().prop_map(|mask| Op::MapMask(u64::from(mask))),
         2 => any::<u16>().prop_map(|mask| Op::FilterMask(u64::from(mask))),
+        1 => Just(Op::CountBits),
         1 => any::<u8>().prop_map(|index| Op::Restore(usize::from(index))),
     ]
 }
@@ -74,6 +76,15 @@ fn apply(op: &Op, gss: &WeightedGss<u8, Bits>, model: &Model) -> (WeightedGss<u8
                 (masked != 0).then_some(Bits(masked))
             }),
             filter_mask(model, *mask),
+        ),
+        // Does not preserve joins, so it sees whether weights are fully joined.
+        Op::CountBits => (
+            gss.map_weights(|weight| Bits(weight.0.count_ones().into())),
+            canonical(
+                model
+                    .iter()
+                    .map(|(stack, weight)| (stack.clone(), Bits(weight.0.count_ones().into()))),
+            ),
         ),
         Op::Restore(_) => unreachable!("restore is handled by the state machine"),
     }

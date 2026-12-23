@@ -1,8 +1,9 @@
 use crate::Weight;
-use crate::materialize::materialize_stacks;
-use crate::nodes::*;
+use crate::merge::{merge, popn};
+use crate::node::{Node, Region, StackRef, WeightedRef};
+use crate::position::{Fork, Position, WeightedCache, WeightedPosition};
 use crate::segment::Segment;
-use crate::stack_visit::{StackLimitExceeded, collect_stacks_top_first};
+use crate::stack_visit::{self, StackLimitExceeded};
 use crate::weight_regions;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -10,140 +11,70 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
 
-enum StackTrieChildren<S> {
-    Small(SmallVec<[(S, usize); 2]>),
-    Large(FxHashMap<S, usize>),
+/// A value in the trie of input stacks. Children sit above their parent.
+struct TrieNode<S> {
+    symbol: S,
+    parent: usize,
+    children: usize,
+    ends_stack: bool,
 }
 
-impl<S> Default for StackTrieChildren<S> {
-    fn default() -> Self {
-        Self::Small(SmallVec::new())
-    }
-}
-
-impl<S> StackTrieChildren<S>
-where
-    S: Eq + Hash,
-{
-    fn get(&self, symbol: &S) -> Option<usize> {
-        match self {
-            Self::Small(children) => children
-                .iter()
-                .find_map(|(candidate, index)| (candidate == symbol).then_some(*index)),
-            Self::Large(children) => children.get(symbol).copied(),
-        }
-    }
-
-    fn insert(&mut self, symbol: S, index: usize) {
-        match self {
-            Self::Small(children) if children.len() < 8 => children.push((symbol, index)),
-            Self::Small(children) => {
-                let mut large = FxHashMap::default();
-                large.extend(children.drain(..));
-                large.insert(symbol, index);
-                *self = Self::Large(large);
-            }
-            Self::Large(children) => {
-                children.insert(symbol, index);
-            }
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Small(children) => children.len(),
-            Self::Large(children) => children.len(),
-        }
-    }
-}
-
-struct StackTrieNode<S> {
-    parent: Option<usize>,
-    symbol: Option<S>,
-    children: StackTrieChildren<S>,
-    terminal: bool,
-}
-
-fn shared_stack_refs<S>(stacks: Vec<Vec<S>>) -> Vec<URef<S>>
+/// Build one graph per bottom-to-top stack, sharing common bottoms.
+fn share_stacks<S>(stacks: Vec<Vec<S>>) -> Vec<StackRef<S>>
 where
     S: Clone + Eq + Hash,
 {
-    let mut nodes = vec![StackTrieNode {
-        parent: None,
-        symbol: None,
-        children: StackTrieChildren::default(),
-        terminal: false,
-    }];
-    let mut terminals = Vec::with_capacity(stacks.len());
-
+    // Trie nodes are numbered from 1. Number 0 is the empty stack.
+    let mut trie = Vec::<TrieNode<S>>::new();
+    let mut edges = FxHashMap::<(usize, S), usize>::default();
+    edges.reserve(stacks.iter().map(Vec::len).max().unwrap_or(0));
+    let mut ends = Vec::with_capacity(stacks.len());
     for stack in stacks {
-        let mut current = 0usize;
+        let mut current = 0;
         for symbol in stack {
-            let next = if let Some(existing) = nodes[current].children.get(&symbol) {
-                existing
-            } else {
-                let next = nodes.len();
-                nodes.push(StackTrieNode {
-                    parent: Some(current),
-                    symbol: Some(symbol.clone()),
-                    children: StackTrieChildren::default(),
-                    terminal: false,
+            let next = trie.len() + 1;
+            let parent = current;
+            current = *edges.entry((parent, symbol)).or_insert_with_key(|key| {
+                trie.push(TrieNode {
+                    symbol: key.1.clone(),
+                    parent,
+                    children: 0,
+                    ends_stack: false,
                 });
-                nodes[current].children.insert(symbol, next);
                 next
-            };
-            current = next;
+            });
+            if current == next && parent > 0 {
+                trie[parent - 1].children += 1;
+            }
         }
-        nodes[current].terminal = true;
-        terminals.push(current);
+        if current > 0 {
+            trie[current - 1].ends_stack = true;
+        }
+        ends.push(current);
     }
 
-    let significant: Vec<bool> = nodes
-        .iter()
-        .enumerate()
-        .map(|(index, node)| index == 0 || node.terminal || node.children.len() != 1)
-        .collect();
-    let mut refs: Vec<Option<URef<S>>> = (0..nodes.len()).map(|_| None).collect();
-    refs[0] = Some(u_end());
-
-    for index in 1..nodes.len() {
-        if !significant[index] {
+    // Give a graph node only to stack ends and to values with several children.
+    let mut built: Vec<Option<StackRef<S>>> = vec![None; trie.len() + 1];
+    built[0] = Some(Node::only_empty(()));
+    for index in 1..built.len() {
+        let node = &trie[index - 1];
+        if !node.ends_stack && node.children == 1 {
             continue;
         }
-
-        let mut values = Vec::new();
-        let mut current = index;
-        loop {
-            values.push(
-                nodes[current]
-                    .symbol
-                    .as_ref()
-                    .expect("non-root trie nodes have a symbol")
-                    .clone(),
-            );
-            let parent = nodes[current]
-                .parent
-                .expect("non-root trie nodes have a parent");
-            if significant[parent] {
-                let floor = refs[parent]
-                    .as_ref()
-                    .expect("significant ancestors are constructed first")
-                    .clone();
-                refs[index] = Some(u_segment(Segment::from_top_first(values), floor));
-                break;
-            }
-            current = parent;
+        let mut values = vec![node.symbol.clone()];
+        let mut below = node.parent;
+        while built[below].is_none() {
+            values.push(trie[below - 1].symbol.clone());
+            below = trie[below - 1].parent;
         }
+        let floor = built[below]
+            .clone()
+            .expect("the loop stops at a built node");
+        let values = Segment::from_top_first(values).expect("one value at least");
+        built[index] = Some(Node::segment(values, floor));
     }
-
-    terminals
-        .into_iter()
-        .map(|terminal| {
-            refs[terminal]
-                .as_ref()
-                .expect("terminal trie nodes are significant")
-                .clone()
-        })
+    ends.into_iter()
+        .map(|end| built[end].clone().expect("stack ends are built"))
         .collect()
 }
 
@@ -155,7 +86,7 @@ pub type Gss<S> = WeightedGss<S, ()>;
 /// Stacks are supplied and returned bottom-to-top. If several represented
 /// alternatives denote the same concrete stack, their weights are joined.
 pub struct WeightedGss<S, W> {
-    pub(crate) root: WRef<S, W>,
+    pub(crate) root: WeightedRef<S, W>,
 }
 
 impl<S, W> Clone for WeightedGss<S, W> {
@@ -176,13 +107,15 @@ impl<S, W> WeightedGss<S, W> {
     /// Construct a GSS containing no stack alternatives.
     #[must_use]
     pub fn new() -> Self {
-        Self { root: w_empty() }
+        Self {
+            root: Node::nothing(),
+        }
     }
 
     /// Return whether this GSS contains no alternatives.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        w_is_empty(&self.root)
+        self.root.is_empty()
     }
 
     /// Return the maximum represented stack depth.
@@ -197,25 +130,36 @@ where
     S: Clone + Eq + Hash,
     W: Weight,
 {
-    fn from_stack_with_end(stack: impl IntoIterator<Item = S>, weight: W, end: &URef<S>) -> Self {
-        let values: Vec<S> = stack.into_iter().collect();
-        let stacks = if values.is_empty() {
-            end.clone()
-        } else {
-            u_segment(
-                Segment::from_top_first(values.into_iter().rev().collect()),
-                end.clone(),
-            )
-        };
+    fn from_region(weight: Arc<W>, stacks: StackRef<S>) -> Self {
         Self {
-            root: w_shared(Arc::new(weight), stacks),
+            root: Node::leaf(Region { weight, stacks }),
         }
+    }
+
+    fn from_positions<'a>(positions: impl IntoIterator<Item = WeightedPosition<'a, S, W>>) -> Self
+    where
+        S: 'a,
+        W: 'a,
+    {
+        Self {
+            root: merge(positions, &mut WeightedCache::default()),
+        }
+    }
+
+    pub(crate) fn position(&self) -> WeightedPosition<'_, S, W> {
+        WeightedPosition::new(&self.root)
     }
 
     /// Construct a GSS containing one bottom-to-top stack.
     #[must_use]
     pub fn from_stack(stack: impl IntoIterator<Item = S>, weight: W) -> Self {
-        Self::from_stack_with_end(stack, weight, &u_end())
+        let mut values: Vec<S> = stack.into_iter().collect();
+        values.reverse();
+        let mut stacks = Node::only_empty(());
+        if let Some(values) = Segment::from_top_first(values) {
+            stacks = Node::segment(values, stacks);
+        }
+        Self::from_region(Arc::new(weight), stacks)
     }
 
     /// Construct several bottom-to-top stacks carrying one shared weight.
@@ -225,14 +169,17 @@ where
         I: IntoIterator<Item = T>,
         T: IntoIterator<Item = S>,
     {
-        let concrete: Vec<Vec<S>> = stacks
+        let stacks = stacks
             .into_iter()
             .map(|stack| stack.into_iter().collect())
             .collect();
-        let stacks = u_merge_all(shared_stack_refs(concrete));
-        Self {
-            root: w_shared(Arc::new(weight), stacks),
-        }
+        let weight = Arc::new(weight);
+        let stacks = share_stacks(stacks);
+        Self::from_positions(
+            stacks
+                .iter()
+                .map(|stacks| WeightedPosition::region(&weight, stacks)),
+        )
     }
 
     /// Construct from bottom-to-top stack and weight pairs.
@@ -242,19 +189,17 @@ where
         I: IntoIterator<Item = (T, W)>,
         T: IntoIterator<Item = S>,
     {
-        let (stacks, weights): (Vec<Vec<S>>, Vec<W>) = entries
+        let (stacks, weights): (Vec<_>, Vec<_>) = entries
             .into_iter()
-            .map(|(stack, weight)| (stack.into_iter().collect(), weight))
+            .map(|(stack, weight)| (stack.into_iter().collect(), Arc::new(weight)))
             .unzip();
-        let stack_refs = shared_stack_refs(stacks);
-        Self {
-            root: w_merge_all(
-                stack_refs
-                    .into_iter()
-                    .zip(weights)
-                    .map(|(stack, weight)| w_shared(Arc::new(weight), stack)),
-            ),
-        }
+        let stacks = share_stacks(stacks);
+        Self::from_positions(
+            weights
+                .iter()
+                .zip(&stacks)
+                .map(|(weight, stacks)| WeightedPosition::region(weight, stacks)),
+        )
     }
 
     #[cfg(feature = "python")]
@@ -263,25 +208,25 @@ where
     }
 
     /// Return the union of the alternatives in `self` and `other`.
+    ///
+    /// Alternatives found on both sides have their weights joined. The cost
+    /// follows the part of the two graphs that overlaps from the top.
     #[must_use]
     pub fn merge(&self, other: &Self) -> Self {
-        Self {
-            root: w_merge(&self.root, &other.root),
-        }
+        Self::from_positions([self.position(), other.position()])
     }
 
     #[cfg(feature = "python")]
     pub(crate) fn merge_all(values: impl IntoIterator<Item = Self>) -> Self {
-        Self {
-            root: w_merge_all(values.into_iter().map(|value| value.root)),
-        }
+        let values: Vec<Self> = values.into_iter().collect();
+        Self::from_positions(values.iter().map(Self::position))
     }
 
     /// Push `symbol` onto every represented stack.
     #[must_use]
     pub fn push(&self, symbol: S) -> Self {
         Self {
-            root: w_push(&self.root, symbol),
+            root: Node::segment(Segment::One(symbol), self.root.clone()),
         }
     }
 
@@ -290,16 +235,14 @@ where
     /// Empty alternatives underflow and disappear.
     #[must_use]
     pub fn pop(&self) -> Self {
-        Self {
-            root: w_pop(&self.root),
-        }
+        self.popn(1)
     }
 
     /// Pop `count` values, discarding alternatives that underflow.
     #[must_use]
     pub fn popn(&self, count: usize) -> Self {
         Self {
-            root: w_popn(&self.root, count),
+            root: popn(self.position(), count),
         }
     }
 
@@ -309,41 +252,54 @@ where
     /// possible, or if an empty-stack alternative is also present.
     #[must_use]
     pub fn top(&self) -> Option<S> {
-        w_single_exclusive_top(&self.root)
+        // A fork always has another top value or the empty stack.
+        self.position().first().cloned()
     }
 
     /// Iterate over the distinct non-empty top values in unspecified order.
     pub fn tops(&self) -> impl Iterator<Item = S> {
-        w_tops(&self.root).into_iter()
+        let mut tops = SmallVec::<[S; 8]>::new();
+        self.position().each_top(|top, _| tops.push(top.clone()));
+        tops.into_iter()
     }
 
     /// Return whether the empty stack is represented.
     #[must_use]
     pub fn has_empty_stack(&self) -> bool {
-        w_has_empty(&self.root)
+        self.position().empty_weight().is_some()
     }
 
     /// Retain alternatives whose top equals `top`, without popping it.
     #[must_use]
     pub fn retain_top(&self, top: &S) -> Self {
-        Self {
-            root: w_retain_top(&self.root, top),
+        match self.position().below(top) {
+            None => Self::new(),
+            Some(_) if self.position().first().is_some() => self.clone(),
+            Some(below) => Self {
+                root: Node::segment(Segment::One(top.clone()), below.to_node()),
+            },
         }
     }
 
     /// Retain only the empty-stack alternative.
     #[must_use]
     pub fn retain_empty(&self) -> Self {
-        Self {
-            root: w_retain_empty(&self.root),
+        match self.position().empty_weight() {
+            None => Self::new(),
+            Some(weight) => Self {
+                root: Node::only_empty(weight.clone()),
+            },
         }
     }
 
     /// Retain alternatives whose top equals `top`, then pop it.
     #[must_use]
     pub fn pop_top(&self, top: &S) -> Self {
-        Self {
-            root: w_pop_top(&self.root, top),
+        match self.position().below(top) {
+            None => Self::new(),
+            Some(below) => Self {
+                root: below.to_node(),
+            },
         }
     }
 
@@ -359,25 +315,17 @@ where
 
     /// Iterate over the weights stored in the factored representation.
     ///
-    /// This is not one item per concrete stack. One stored weight may apply to
-    /// many stacks, equal values may be yielded more than once, and several
-    /// structural paths spelling the same stack may share one yielded weight.
-    /// Iteration order and item count are not semantic properties of the GSS.
-    /// Shared weighted nodes are visited once.
+    /// Every stack has exactly one stored weight, its joined weight. One stored
+    /// weight may cover many stacks, and equal weights may be yielded more than
+    /// once. The order and the number of items are unspecified.
     pub fn weights(&self) -> impl Iterator<Item = &W> {
-        weight_regions::iter(self)
+        weight_regions::Weights::new(&self.root)
     }
 
-    /// Transform each stored weight region while preserving stack sharing.
+    /// Replace the weight of every stack, preserving stack sharing.
     ///
-    /// The callback is applied to the factored representation, not once to the
-    /// joined weight of each concrete stack. No algebraic law is required. If
-    /// the result must be independent of equivalent refactorings, `transform`
-    /// should preserve joins:
-    ///
-    /// ```text
-    /// transform(a.join(b)) == transform(a).join(transform(b))
-    /// ```
+    /// Each stack's new weight is `transform` of its joined weight. `transform`
+    /// runs once per stored weight, which may cover many stacks.
     #[must_use]
     pub fn map_weights<V>(&self, mut transform: impl FnMut(&W) -> V) -> WeightedGss<S, V>
     where
@@ -386,25 +334,18 @@ where
         self.filter_map_weights(|weight| Some(transform(weight)))
     }
 
-    /// Transform or discard each stored weight region while preserving sharing.
+    /// Replace the weight of every stack, or remove the stack.
     ///
-    /// The callback is applied to the factored representation, not once to the
-    /// joined weight of each concrete stack. `None` removes the complete stack
-    /// sublanguage covered by that stored weight. No algebraic law is required.
-    ///
-    /// For a result independent of equivalent refactorings, lift `join` to
-    /// `Option<V>` by treating `None` as no contribution and joining two
-    /// `Some` values, then require:
-    ///
-    /// ```text
-    /// transform(a.join(b)) == join_options(transform(a), transform(b))
-    /// ```
+    /// Like [`Self::map_weights`], but stacks whose weight maps to `None` are
+    /// removed.
     #[must_use]
     pub fn filter_map_weights<V>(&self, transform: impl FnMut(&W) -> Option<V>) -> WeightedGss<S, V>
     where
         V: Weight,
     {
-        weight_regions::filter_map(self, transform)
+        WeightedGss {
+            root: weight_regions::filter_map(&self.root, transform),
+        }
     }
 
     /// Join the weights of all represented alternatives.
@@ -412,28 +353,30 @@ where
     /// Returns `None` only when this GSS contains no alternatives.
     #[must_use]
     pub fn joined_weight(&self) -> Option<W> {
-        w_joined_weight(&self.root)
+        self.weights().fold(None, |joined, weight| match joined {
+            None => Some(weight.clone()),
+            Some(joined) => Some(joined.join(weight)),
+        })
     }
 
     #[cfg(feature = "python")]
     pub(crate) fn empty_weight(&self) -> Option<W> {
-        w_empty_weight(&self.root)
+        self.position()
+            .empty_weight()
+            .map(|weight| weight.as_ref().clone())
     }
 
-    /// Materialise canonical bottom-to-top stacks and their joined weights.
+    /// Materialise each distinct bottom-to-top stack with its joined weight.
     ///
-    /// `max_stacks` bounds the number of distinct concrete stacks returned.
-    /// The method returns [`StackLimitExceeded`] instead of silently truncating.
+    /// Returns [`StackLimitExceeded`] when there are more than `max_stacks`
+    /// stacks. That check takes constant time.
     pub fn to_stacks(&self, max_stacks: usize) -> Result<Vec<(Vec<S>, W)>, StackLimitExceeded> {
-        if self.root.paths == 1 {
-            let mut stacks = collect_stacks_top_first(self, max_stacks)?;
-            for (stack, _) in &mut stacks {
-                stack.reverse();
-            }
-            Ok(stacks)
-        } else {
-            materialize_stacks(&self.root, max_stacks)
-        }
+        stack_visit::check_limit(self, max_stacks)?;
+        let mut stacks = Vec::with_capacity(self.root.stacks);
+        stack_visit::visit(self.position(), |stack, weight| {
+            stacks.push((stack.iter().rev().cloned().collect(), weight.clone()));
+        });
+        Ok(stacks)
     }
 }
 
@@ -450,6 +393,7 @@ impl<S, W> fmt::Debug for WeightedGss<S, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::Kind;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Bits(u8);
@@ -462,14 +406,14 @@ mod tests {
 
     #[test]
     fn batched_construction_shares_common_stack_floors() {
-        let refs = shared_stack_refs(vec![vec![0_u8, 1, 2], vec![0, 1, 3]]);
+        let refs = share_stacks(vec![vec![0_u8, 1, 2], vec![0, 1, 3]]);
         let first_floor = match &refs[0].kind {
-            UKind::Segment { next, .. } => next,
-            UKind::Branch { .. } => panic!("non-empty stack should start with a segment"),
+            Kind::Segment { next, .. } => next,
+            _ => panic!("non-empty stack should start with a segment"),
         };
         let second_floor = match &refs[1].kind {
-            UKind::Segment { next, .. } => next,
-            UKind::Branch { .. } => panic!("non-empty stack should start with a segment"),
+            Kind::Segment { next, .. } => next,
+            _ => panic!("non-empty stack should start with a segment"),
         };
         assert!(Arc::ptr_eq(first_floor, second_floor));
     }
@@ -483,7 +427,7 @@ mod tests {
         ]);
         let popped = gss.pop();
         assert_eq!(popped.to_stacks(1).unwrap(), vec![(vec![0, 1], Bits(7))]);
-        assert_eq!(popped.root.paths, 1);
+        assert_eq!(popped.root.stacks, 1);
     }
 
     #[test]
@@ -501,7 +445,7 @@ mod tests {
         let gss = WeightedGss::from_stacks([(left, Bits(1)), (right, Bits(2))]);
         assert_eq!(gss.max_depth(), depth);
         assert_eq!(gss.top(), Some((depth - 1) as u32));
-        assert!(matches!(gss.root.kind, WKind::Segment { .. }));
+        assert!(matches!(gss.root.kind, Kind::Segment { .. }));
 
         let popped = gss.popn(depth - 1);
         let mut stacks = popped.to_stacks(2).unwrap();
@@ -535,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_stack_refs_handle_empty_duplicate_and_prefix_stacks() {
+    fn share_stacks_handle_empty_duplicate_and_prefix_stacks() {
         let gss = WeightedGss::from_stacks([
             (Vec::<u8>::new(), Bits(1)),
             (vec![0], Bits(2)),
@@ -552,5 +496,25 @@ mod tests {
                 (vec![0, 1], Bits(12)),
             ]
         );
+    }
+
+    #[test]
+    fn merging_what_is_already_there_changes_nothing() {
+        let deep = WeightedGss::from_stacks((0_u32..20).map(|value| {
+            let stack: Vec<u32> = (0..value).chain([value % 3, value]).collect();
+            (stack, Bits(1 << (value % 4)))
+        }));
+        let same_weight = deep.map_weights(|_| Bits(1));
+        for gss in [deep, same_weight] {
+            let part = WeightedGss::from_stacks(gss.to_stacks(20).unwrap().split_off(7));
+            assert!(Arc::ptr_eq(&gss.merge(&part).root, &gss.root));
+        }
+    }
+
+    #[test]
+    fn a_retained_stack_exposes_its_linear_prefix() {
+        let gss = WeightedGss::from_stacks([(vec![0_u8, 1], Bits(1)), (vec![0, 2], Bits(2))]);
+        assert!(crate::linear_prefix(&gss).is_none());
+        assert!(crate::linear_prefix(&gss.retain_top(&2)).is_some());
     }
 }
