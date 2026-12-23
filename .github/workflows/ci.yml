@@ -68,7 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.8", "3.9", "3.12", "3.14"]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # The last image with Python 3.8 and 3.9.
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
